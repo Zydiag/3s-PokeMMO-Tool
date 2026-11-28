@@ -211,7 +211,9 @@ partial class LiveRouteOCR
             Height = GetArg(args, "--height", 0.140)
         };
         Log($"ROI base: L={roi.Left:P0} T={roi.Top:P0} W={roi.Width:P0} H={roi.Height:P0}");
-        var battleRoi = new Roi { Left = 0.25, Top = 0.13, Width = 0.21, Height = 0.3 };
+        // local: full-width strip under the top HUD; holds the single wild name (y~166 @1108) and all horde names (y~120).
+        // ponytail: tuned for a 1108px-tall window, the game HUD does not scale; make Top/Height settings if heights vary.
+        var battleRoi = new Roi { Left = 0.0, Top = 0.085, Width = 1.0, Height = 0.13 };
         Log($"Battle ROI: L={battleRoi.Left:P0} T={battleRoi.Top:P0} W={battleRoi.Width:P0} H={battleRoi.Height:P0}");
 
         // Settings & env
@@ -456,7 +458,8 @@ partial class LiveRouteOCR
         var piped = (token == ch.NoToken) ? ch.NoToken : $"{ch.Kind.ToUpper()}|{token}";
         var key = ch.Kind == "route" ? "route" : "mon";
         var jsonSimple = $"{{\"{key}\":\"{Escape(token)}\"}}";
-        var jsonRich = $"{{\"type\":\"{ch.Kind}\",\"text\":\"{Escape(token)}\",\"raw\":\"{Escape(raw ?? "")}\",\"conf\":{confPct}}}";
+        var hp = ch.Kind == "mon" ? $",\"hp\":{LastHpJson}" : "";
+        var jsonRich = $"{{\"type\":\"{ch.Kind}\",\"text\":\"{Escape(token)}\",\"raw\":\"{Escape(raw ?? "")}\",\"conf\":{confPct}{hp}}}";
 
         var payloads = new[] { plain, piped, jsonSimple, jsonRich };
         foreach (var msg in payloads)
@@ -763,7 +766,7 @@ partial class LiveRouteOCR
                 var pt = new POINT { X = 0, Y = 0 }; ClientToScreen(hWnd, ref pt);
                 int cw = Math.Max(1, rc.Right - rc.Left), ch = Math.Max(1, rc.Bottom - rc.Top);
                 var rBase = roi.ToRectangle(cw, ch);
-                var r = ZoomRectangle(rBase, cw, ch, BattleCaptureZoom);
+                var r = rBase; // local: no zoom, the strip is already exact
                 using var crop = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
                 if (!CaptureRegionInto(crop, hWnd, pt, r))
                 {
@@ -781,6 +784,7 @@ partial class LiveRouteOCR
                     catch (Exception ex) { LogBattle($"Capture save failed: {ex.Message}"); }
                     LogBattle($"Saved capture: {BattleCapPath}");
                 }
+                LastHpJson = "[" + string.Join(",", MeasureHpBars(crop)) + "]";
 
                 var nameList = new List<string>();
                 string rawUsed = "";
@@ -800,7 +804,7 @@ partial class LiveRouteOCR
                         using var page = engine.Process(pix, pass.Psm);
                         var raw = (page.GetText() ?? "").Trim();
                         var cleanedAll = Regex.Replace(raw, "[^A-Za-z0-9'\\- \\r\\n]", " ").Trim();
-                        cleanedAll = Regex.Replace(cleanedAll, "\\bLv\\.?\\s*\\d+\\b", "", RegexOptions.IgnoreCase).Trim();
+                        cleanedAll = Regex.Replace(cleanedAll, "\\bLv\\.?\\s*\\d+\\b", "\n", RegexOptions.IgnoreCase).Trim(); // local: newline splits horde names on one row
 
                         foreach (var line in cleanedAll.Split('\n'))
 
@@ -1059,6 +1063,35 @@ static Bitmap PreprocessBattle(Bitmap src, int threshold, int upsample)
             }
         up.Dispose();
         return bin;
+    }
+
+    static volatile string LastHpJson = "[]";
+
+    // local: HP % per bar, left-to-right then top-to-bottom. A bar = a 1px neutral-gray (95-130) frame line
+    // >= 60px long with coloured fill (max-min >= 40) two rows below; fill % = coloured px / frame length.
+    static unsafe List<int> MeasureHpBars(Bitmap src)
+    {
+        var found = new List<(int Y, int X, int Pct)>();
+        var data = src.LockBits(new Rectangle(0, 0, src.Width, src.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            byte* b0 = (byte*)data.Scan0;
+            int w = src.Width, stride = data.Stride;
+            bool Gray(int x, int y) { byte* p = b0 + y * stride + x * 3; int mx = Math.Max(p[0], Math.Max(p[1], p[2])), mn = Math.Min(p[0], Math.Min(p[1], p[2])); return mx - mn <= 6 && p[2] >= 95 && p[2] <= 130; }
+            bool Sat(int x, int y) { byte* p = b0 + y * stride + x * 3; return Math.Max(p[0], Math.Max(p[1], p[2])) - Math.Min(p[0], Math.Min(p[1], p[2])) >= 40; }
+            for (int y = 0; y < src.Height - 2; y++)
+                for (int x = 0; x < w;)
+                {
+                    if (!Gray(x, y)) { x++; continue; }
+                    int x0 = x; while (x < w && Gray(x, y)) x++;
+                    int x1 = x - 1;
+                    if (x1 - x0 < 60 || !Sat(x0 + 2, y + 2) || found.Any(f => Math.Abs(f.Y - y) < 10 && Math.Abs(f.X - x0) < 20)) continue;
+                    int n = 0; for (int i = x0; i <= x1; i++) if (Sat(i, y + 2)) n++;
+                    found.Add((y, x0, (int)Math.Round(100.0 * n / (x1 - x0 + 1))));
+                }
+        }
+        finally { src.UnlockBits(data); }
+        return found.OrderBy(f => f.Y / 10).ThenBy(f => f.X).Select(f => f.Pct).ToList();
     }
 
     static unsafe Bitmap RemoveBattleHud(Bitmap src)
